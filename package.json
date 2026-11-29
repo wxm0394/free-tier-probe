@@ -1,0 +1,1 @@
+{"dependencies":{"@prisma/composer":"latest","@prisma/composer-prisma-cloud":"latest"},"devDependencies":{"prisma":"latest","typescript":"latest"},"name":"free-tier-probe-prisma","private":true,"scripts":{"build":"bun build src/server.ts --target=bun --outfile dist/server.mjs"},"type":"module","version":"1.0.0"}
