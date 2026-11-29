@@ -1,1 +1,27 @@
-{"dependencies":{"@prisma/composer":"latest","@prisma/composer-prisma-cloud":"latest"},"devDependencies":{"prisma":"latest","typescript":"latest"},"name":"free-tier-probe-prisma","private":true,"scripts":{"build":"bun build src/server.ts --target=bun --outfile dist/server.mjs"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "@prisma/composer": "latest",
+    "@prisma/composer-prisma-cloud": "latest",
+    "@prisma/orm-postgres": "8.0.0-rc.25",
+    "effect": "4.1.4",
+    "pg": "^8.22.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.20.0",
+    "prisma": "latest",
+    "typescript": "latest"
+  },
+  "name": "free-tier-probe-prisma",
+  "private": true,
+  "scripts": {
+    "build": "bun build src/server.ts --target=bun --outfile dist/server.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0",
+  "overrides": {
+    "@effect/platform-bun": "4.1.4",
+    "@effect/platform-node": "4.1.4",
+    "@effect/platform-node-shared": "4.1.4",
+    "effect": "4.1.4"
+  }
+}
