@@ -3,16 +3,35 @@
 <head>
 <meta charset="utf-8">
 <title>free-tier-probe</title>
-<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:10vh auto;padding:0 20px;color:#222}code{background:#f0f0f0;padding:2px 6px;border-radius:4px}</style>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:8vh auto;padding:0 20px;color:#e2e8f0;background:#0f172a;line-height:1.6}
+  h1{color:#38bdf8;margin-bottom:6px}
+  code{background:#1e293b;color:#a7f3d0;padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:14px 16px;margin-top:16px}
+</style>
 </head>
 <body>
 <h1>free-tier-probe: OK</h1>
-<p>This is a minimal test app deployed to verify a free hosting tier actually runs.</p>
-<p>Served from: <code id="host">?</code></p>
-<p>Time (client): <code id="time">?</code></p>
+<p>Minimal non-root container probe (<code>nginxinc/nginx-unprivileged:alpine</code> on port <code>8080</code>) deployed to verify a free hosting tier actually runs.</p>
+<div class="card">
+  <div>Served from: <code id="host">?</code></div>
+  <div>Protocol / TLS: <code id="proto">?</code></div>
+  <div>Response Server Header: <code id="server-hdr">checking...</code></div>
+  <div>Round-Trip Latency: <code id="rtt">checking...</code></div>
+  <div>Time (client): <code id="time">?</code></div>
+</div>
 <script>
 document.getElementById('host').textContent = window.location.host;
+document.getElementById('proto').textContent = window.location.protocol;
 document.getElementById('time').textContent = new Date().toISOString();
+const t0 = performance.now();
+fetch(window.location.href, { method: 'HEAD', cache: 'no-store' }).then(res => {
+  const dt = Math.round(performance.now() - t0);
+  document.getElementById('rtt').textContent = dt + ' ms (HTTP ' + res.status + ')';
+  document.getElementById('server-hdr').textContent = res.headers.get('server') || '(stripped by edge proxy)';
+}).catch(() => {
+  document.getElementById('rtt').textContent = 'N/A';
+});
 </script>
 </body>
 </html>
