@@ -1,0 +1,34 @@
+name: sync-platform-branches
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'infrlo/**'
+      - 'nginx/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync infrlo/ to infrlo branch root and nginx/ to orkestr branch root
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 1. Publish nginx/ contents as root of orkestr branch
+          ORKESTR_COMMIT=$(git subtree split --prefix=nginx HEAD)
+          git push --force origin "${ORKESTR_COMMIT}:refs/heads/orkestr"
+
+          # 2. Publish infrlo/ contents as root of infrlo branch
+          INFRLO_COMMIT=$(git subtree split --prefix=infrlo HEAD)
+          git push --force origin "${INFRLO_COMMIT}:refs/heads/infrlo"

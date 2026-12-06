@@ -2,6 +2,13 @@ name: prisma-deploy
 
 on:
   push:
+    branches:
+      - main
+    paths-ignore:
+      - 'infrlo/**'
+      - 'nginx/**'
+      - '**.md'
+      - '.github/workflows/sync-branches.yml'
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +22,7 @@ permissions:
 
 jobs:
   deploy:
-    if: github.ref_type == 'branch'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
