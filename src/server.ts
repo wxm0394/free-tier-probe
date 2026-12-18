@@ -3,6 +3,69 @@ import os from "node:os";
 import dns from "node:dns/promises";
 import service from "./service.ts";
 
+// BEGIN SHARED-PROBE-CORE
+// Duplicated verbatim in src/server.ts and infrlo/server.js (Infrlo edition
+// must stay zero-dependency single-file for subtree-split deploys).
+// Edit both copies; scripts/check-sync.mjs fails if they drift.
+/** @type {string} */
+const EGRESS_USER_AGENT =
+  "free-tier-probe/1.0 (self-test; +https://github.com/wxm0394/free-tier-probe)";
+
+/**
+ * @param {string | null} raw cgroup memory.max / memory.limit_in_bytes
+ * @returns {number | "max" | null} limit in MiB; >= 1 TiB means unconstrained (cgroup v1)
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function parseMemLimitMB(raw) {
+  if (!raw) return null;
+  if (raw === "max") return "max";
+  const bytes = Number(raw);
+  return Number.isFinite(bytes) && bytes > 0 && bytes < 1099511627776
+    ? Math.round((bytes / 1048576) * 10) / 10
+    : "max";
+}
+
+/**
+ * @param {string | null} cpuMaxRaw cgroup v2 cpu.max
+ * @param {string | null} v1QuotaRaw cgroup v1 cpu.cfs_quota_us
+ * @param {string | null} v1PeriodRaw cgroup v1 cpu.cfs_period_us
+ * @returns {number | "max" | null} CPU quota in cores
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function parseCpuQuotaCores(cpuMaxRaw, v1QuotaRaw, v1PeriodRaw) {
+  if (cpuMaxRaw) {
+    const [quotaStr, periodStr] = cpuMaxRaw.split(/\s+/);
+    if (quotaStr === "max") return "max";
+    const quota = Number(quotaStr);
+    const period = Number(periodStr) || 100000;
+    return Number.isFinite(quota) && quota > 0
+      ? Math.round((quota / period) * 100) / 100
+      : null;
+  }
+  const v1Quota = Number(v1QuotaRaw);
+  const v1Period = Number(v1PeriodRaw) || 100000;
+  if (!Number.isFinite(v1Quota) || v1QuotaRaw === null) return null;
+  return v1Quota < 0 ? "max" : Math.round((v1Quota / v1Period) * 100) / 100;
+}
+
+/**
+ * Constant-time token comparison.
+ * @param {string | null | undefined} provided
+ * @param {string | null | undefined} expected
+ * @returns {boolean}
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function tokenMatches(provided, expected) {
+  if (!provided || !expected) return false;
+  let diff = provided.length ^ expected.length;
+  const len = Math.max(provided.length, expected.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (provided.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+// END SHARED-PROBE-CORE
+
 function readTextSafe(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, "utf8").trim();
@@ -32,44 +95,18 @@ function inspectCgroup() {
     readTextSafe("/sys/fs/cgroup/memory/memory.usage_in_bytes");
   const cpuMaxRaw = readTextSafe("/sys/fs/cgroup/cpu.max");
 
-  let memLimitMB: number | "max" | null = null;
-  if (memMaxRaw) {
-    if (memMaxRaw === "max") {
-      memLimitMB = "max";
-    } else {
-      const bytes = Number(memMaxRaw);
-      // Values >= 1 TiB in cgroup v1 usually mean unconstrained host limit
-      memLimitMB =
-        Number.isFinite(bytes) && bytes > 0 && bytes < 1099511627776
-          ? Math.round((bytes / 1048576) * 10) / 10
-          : "max";
-    }
-  }
+  const memLimitMB = parseMemLimitMB(memMaxRaw);
 
   let memCurrentMB: number | null = null;
   if (memCurRaw && Number.isFinite(Number(memCurRaw))) {
     memCurrentMB = Math.round((Number(memCurRaw) / 1048576) * 10) / 10;
   }
 
-  let cpuQuotaCores: number | "max" | null = null;
-  if (cpuMaxRaw) {
-    const [quotaStr, periodStr] = cpuMaxRaw.split(/\s+/);
-    if (quotaStr === "max") {
-      cpuQuotaCores = "max";
-    } else {
-      const quota = Number(quotaStr);
-      const period = Number(periodStr) || 100000;
-      if (Number.isFinite(quota) && quota > 0) {
-        cpuQuotaCores = Math.round((quota / period) * 100) / 100;
-      }
-    }
-  } else {
-    const v1Quota = Number(readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"));
-    const v1Period = Number(readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_period_us")) || 100000;
-    if (Number.isFinite(v1Quota)) {
-      cpuQuotaCores = v1Quota < 0 ? "max" : Math.round((v1Quota / v1Period) * 100) / 100;
-    }
-  }
+  const cpuQuotaCores = parseCpuQuotaCores(
+    cpuMaxRaw,
+    readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+  );
 
   return {
     mem_limit_mb: memLimitMB,
@@ -155,8 +192,7 @@ async function runEgressProbe() {
     const resp = await fetch("https://1.1.1.1/cdn-cgi/trace", {
       signal: controller.signal,
       headers: {
-        "User-Agent":
-          "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+        "User-Agent": EGRESS_USER_AGENT,
       },
     });
     clearTimeout(timer);
@@ -234,6 +270,32 @@ loadEndpoint('/probe');
 </body>
 </html>`;
 
+const PROBE_TOKEN = process.env.PROBE_TOKEN || null;
+
+function isAuthorized(req: Request, url: URL): boolean {
+  if (!PROBE_TOKEN) return false;
+  return tokenMatches(req.headers.get("x-probe-token") || url.searchParams.get("token"), PROBE_TOKEN);
+}
+
+function unauthorized(): Response {
+  return Response.json(
+    { error: "unauthorized: set x-probe-token header or ?token=" },
+    { status: 401, headers: { "cache-control": "no-store" } }
+  );
+}
+
+// Without PROBE_TOKEN configured, /probe stays up for smoke checks but
+// host-identifying fields are redacted.
+function redactProbe(payload: ReturnType<typeof buildProbePayload>) {
+  payload.runtime.pid = null as unknown as number;
+  payload.runtime.uid = null;
+  payload.runtime.gid = null;
+  payload.host.hostname = null as unknown as string;
+  payload.host.cpu_model = null as unknown as string;
+  payload.filesystem.cwd = null as unknown as string;
+  return { ...payload, redacted: true };
+}
+
 Bun.serve({
   port: service.port(),
   hostname: "0.0.0.0",
@@ -245,11 +307,14 @@ Bun.serve({
       });
     }
     if (url.pathname === "/probe" || url.pathname === "/api/info") {
-      return Response.json(buildProbePayload(), {
+      if (PROBE_TOKEN && !isAuthorized(req, url)) return unauthorized();
+      const payload = buildProbePayload();
+      return Response.json(PROBE_TOKEN ? payload : redactProbe(payload), {
         headers: { "cache-control": "no-store" },
       });
     }
     if (url.pathname === "/egress") {
+      if (PROBE_TOKEN && !isAuthorized(req, url)) return unauthorized();
       const result = await runEgressProbe();
       return Response.json(result, {
         headers: { "cache-control": "no-store" },

@@ -1,20 +1,22 @@
 {
   "dependencies": {
-    "@prisma/composer": "latest",
-    "@prisma/composer-prisma-cloud": "latest",
+    "@prisma/composer": "0.40.0",
+    "@prisma/composer-prisma-cloud": "0.40.0",
     "@prisma/orm-postgres": "8.0.0-rc.25",
     "effect": "4.1.4",
-    "pg": "^8.22.0"
+    "pg": "8.23.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.20.0",
-    "prisma": "latest",
-    "typescript": "latest"
+    "@types/pg": "8.23.1",
+    "prisma": "8.0.0-rc.36",
+    "typescript": "7.0.2"
   },
   "name": "free-tier-probe-prisma",
   "private": true,
   "scripts": {
-    "build": "bun build src/server.ts --target=bun --outfile dist/server.mjs"
+    "build": "bun build src/server.ts --target=bun --outfile dist/server.mjs",
+    "test": "node --test test/probe.test.mjs",
+    "check-sync": "node scripts/check-sync.mjs"
   },
   "type": "module",
   "version": "1.0.0",
