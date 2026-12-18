@@ -8,7 +8,71 @@ const { once } = require("events");
 
 // 1 MiB of random bytes, reused for every chunk (incompressible, cheap).
 const CHUNK = crypto.randomBytes(1024 * 1024);
-const MAX_MB = 5120;
+const MAX_MB = 1024; // with PROBE_TOKEN; unauthenticated cap below
+const MAX_MB_NO_TOKEN = 16;
+
+// BEGIN SHARED-PROBE-CORE
+// Duplicated verbatim in src/server.ts and infrlo/server.js (Infrlo edition
+// must stay zero-dependency single-file for subtree-split deploys).
+// Edit both copies; scripts/check-sync.mjs fails if they drift.
+/** @type {string} */
+const EGRESS_USER_AGENT =
+  "free-tier-probe/1.0 (self-test; +https://github.com/wxm0394/free-tier-probe)";
+
+/**
+ * @param {string | null} raw cgroup memory.max / memory.limit_in_bytes
+ * @returns {number | "max" | null} limit in MiB; >= 1 TiB means unconstrained (cgroup v1)
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function parseMemLimitMB(raw) {
+  if (!raw) return null;
+  if (raw === "max") return "max";
+  const bytes = Number(raw);
+  return Number.isFinite(bytes) && bytes > 0 && bytes < 1099511627776
+    ? Math.round((bytes / 1048576) * 10) / 10
+    : "max";
+}
+
+/**
+ * @param {string | null} cpuMaxRaw cgroup v2 cpu.max
+ * @param {string | null} v1QuotaRaw cgroup v1 cpu.cfs_quota_us
+ * @param {string | null} v1PeriodRaw cgroup v1 cpu.cfs_period_us
+ * @returns {number | "max" | null} CPU quota in cores
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function parseCpuQuotaCores(cpuMaxRaw, v1QuotaRaw, v1PeriodRaw) {
+  if (cpuMaxRaw) {
+    const [quotaStr, periodStr] = cpuMaxRaw.split(/\s+/);
+    if (quotaStr === "max") return "max";
+    const quota = Number(quotaStr);
+    const period = Number(periodStr) || 100000;
+    return Number.isFinite(quota) && quota > 0
+      ? Math.round((quota / period) * 100) / 100
+      : null;
+  }
+  const v1Quota = Number(v1QuotaRaw);
+  const v1Period = Number(v1PeriodRaw) || 100000;
+  if (!Number.isFinite(v1Quota) || v1QuotaRaw === null) return null;
+  return v1Quota < 0 ? "max" : Math.round((v1Quota / v1Period) * 100) / 100;
+}
+
+/**
+ * Constant-time token comparison.
+ * @param {string | null | undefined} provided
+ * @param {string | null | undefined} expected
+ * @returns {boolean}
+ */
+// @ts-ignore -- types in JSDoc above; shared verbatim with the JS edition
+function tokenMatches(provided, expected) {
+  if (!provided || !expected) return false;
+  let diff = provided.length ^ expected.length;
+  const len = Math.max(provided.length, expected.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (provided.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+// END SHARED-PROBE-CORE
 
 function readTextSafe(filePath) {
   try {
@@ -38,43 +102,18 @@ function inspectCgroup() {
     readTextSafe("/sys/fs/cgroup/memory/memory.usage_in_bytes");
   const cpuMaxRaw = readTextSafe("/sys/fs/cgroup/cpu.max");
 
-  let memLimitMB = null;
-  if (memMaxRaw) {
-    if (memMaxRaw === "max") {
-      memLimitMB = "max";
-    } else {
-      const bytes = Number(memMaxRaw);
-      memLimitMB =
-        Number.isFinite(bytes) && bytes > 0 && bytes < 1099511627776
-          ? Math.round((bytes / 1048576) * 10) / 10
-          : "max";
-    }
-  }
+  const memLimitMB = parseMemLimitMB(memMaxRaw);
 
   let memCurrentMB = null;
   if (memCurRaw && Number.isFinite(Number(memCurRaw))) {
     memCurrentMB = Math.round((Number(memCurRaw) / 1048576) * 10) / 10;
   }
 
-  let cpuQuotaCores = null;
-  if (cpuMaxRaw) {
-    const [quotaStr, periodStr] = cpuMaxRaw.split(/\s+/);
-    if (quotaStr === "max") {
-      cpuQuotaCores = "max";
-    } else {
-      const quota = Number(quotaStr);
-      const period = Number(periodStr) || 100000;
-      if (Number.isFinite(quota) && quota > 0) {
-        cpuQuotaCores = Math.round((quota / period) * 100) / 100;
-      }
-    }
-  } else {
-    const v1Quota = Number(readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"));
-    const v1Period = Number(readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_period_us")) || 100000;
-    if (Number.isFinite(v1Quota)) {
-      cpuQuotaCores = v1Quota < 0 ? "max" : Math.round((v1Quota / v1Period) * 100) / 100;
-    }
-  }
+  const cpuQuotaCores = parseCpuQuotaCores(
+    cpuMaxRaw,
+    readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    readTextSafe("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+  );
 
   return {
     mem_limit_mb: memLimitMB,
@@ -140,8 +179,7 @@ function runEgressProbe() {
         {
           timeout: 4500,
           headers: {
-            "User-Agent":
-              "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+            "User-Agent": EGRESS_USER_AGENT,
           },
         },
         (resp) => {
@@ -209,6 +247,31 @@ function runEgressProbe() {
   });
 }
 
+const PROBE_TOKEN = process.env.PROBE_TOKEN || null;
+
+function isAuthorized(req, url) {
+  if (!PROBE_TOKEN) return false;
+  return tokenMatches(req.headers["x-probe-token"] || url.searchParams.get("token"), PROBE_TOKEN);
+}
+
+function sendUnauthorized(res) {
+  res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify({ error: "unauthorized: set x-probe-token header or ?token=" }) + "\n");
+}
+
+// Without PROBE_TOKEN configured, /probe stays up for smoke checks but
+// host-identifying fields are redacted.
+function redactProbe(payload) {
+  payload.runtime.pid = null;
+  payload.runtime.uid = null;
+  payload.runtime.gid = null;
+  payload.host.hostname = null;
+  payload.host.cpu_model = null;
+  payload.filesystem.cwd = null;
+  payload.redacted = true;
+  return payload;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname === "/") {
@@ -217,7 +280,7 @@ const server = http.createServer(async (req, res) => {
       "free-tier-probe: OK\n" +
         "/probe         inspect real cgroup RAM/CPU quota, UID, writable FS & uptime\n" +
         "/egress        test outbound DNS & HTTPS connectivity + egress IP/colo\n" +
-        "/big?mb=1024   streams N MiB (max 5120) of random bytes\n" +
+        "/big?mb=1024   streams N MiB of random bytes (max 1024 with PROBE_TOKEN, 16 without)\n" +
         "/health        ok\n"
     );
     return;
@@ -228,14 +291,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/probe" || url.pathname === "/api/info") {
+    if (PROBE_TOKEN && !isAuthorized(req, url)) return sendUnauthorized(res);
+    const payload = buildProbePayload();
     res.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
     });
-    res.end(JSON.stringify(buildProbePayload(), null, 2) + "\n");
+    res.end(JSON.stringify(PROBE_TOKEN ? payload : redactProbe(payload), null, 2) + "\n");
     return;
   }
   if (url.pathname === "/egress") {
+    if (PROBE_TOKEN && !isAuthorized(req, url)) return sendUnauthorized(res);
     const egress = await runEgressProbe();
     res.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
@@ -245,9 +311,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/big") {
-    let mb = parseInt(url.searchParams.get("mb") || "1024", 10);
-    if (!Number.isFinite(mb) || mb < 1) mb = 1024;
-    if (mb > MAX_MB) mb = MAX_MB;
+    if (PROBE_TOKEN && !isAuthorized(req, url)) return sendUnauthorized(res);
+    const cap = PROBE_TOKEN ? MAX_MB : MAX_MB_NO_TOKEN;
+    let mb = parseInt(url.searchParams.get("mb") || String(cap), 10);
+    if (!Number.isFinite(mb) || mb < 1) mb = cap;
+    if (mb > cap) mb = cap;
     const total = mb * 1024 * 1024;
     res.writeHead(200, {
       "content-type": "application/octet-stream",
@@ -273,7 +341,11 @@ const server = http.createServer(async (req, res) => {
   res.end("not found\n");
 });
 
-const port = parseInt(process.env.PORT || "3000", 10);
-server.listen(port, "0.0.0.0", () => {
-  console.log(`free-tier-probe listening on ${port}`);
-});
+if (require.main === module) {
+  const port = parseInt(process.env.PORT || "3000", 10);
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`free-tier-probe listening on ${port}`);
+  });
+}
+
+module.exports = { server, parseMemLimitMB, parseCpuQuotaCores, tokenMatches, buildProbePayload, redactProbe };
